@@ -127,7 +127,7 @@ local function animate(target, prop, goal, _, opts)
 	local map = Tw[target]
 	if not map then map = {}; Tw[target] = map end
 	if map[prop] then map[prop]:Cancel() end
-	local tw = TweenService:Create(target, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { [prop] = goal })
+	local tw = TweenService:Create(target, TweenInfo.new(0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), { [prop] = goal })
 	map[prop] = tw
 	if opts and opts.Done then
 		tw.Completed:Once(function(state) if state == Enum.PlaybackState.Completed then opts.Done() end end)
@@ -143,8 +143,16 @@ local function place(target, prop, value, animated)
 	if animated then animate(target, prop, value) else snap(target, prop, value) end
 end
 
-local Bound = setmetatable({}, { __mode = "k" })
-local Texts = setmetatable({}, { __mode = "k" })
+-- strong refs on purpose: weak Instance keys get collected while the instance is still alive,
+-- which silently drops it from theme / font updates
+local Bound, Texts = {}, {}
+local Tracked = {}
+local function track(inst)
+	if Tracked[inst] then return end
+	Tracked[inst] = inst.Destroying:Connect(function()
+		Bound[inst], Texts[inst], Tracked[inst] = nil, nil, nil
+	end)
+end
 
 local function resolve(source)
 	if type(source) == "function" then return source() end
@@ -152,7 +160,7 @@ local function resolve(source)
 end
 local function bind(inst, prop, source)
 	local b = Bound[inst]
-	if not b then b = {}; Bound[inst] = b end
+	if not b then b = {}; Bound[inst] = b; track(inst) end
 	b[prop] = source
 	inst[prop] = resolve(source)
 end
@@ -180,7 +188,7 @@ end
 local function setText(inst, text, prop)
 	prop = prop or "Text"
 	local e = Texts[inst]
-	if not e then e = {}; Texts[inst] = e end
+	if not e then e = {}; Texts[inst] = e; track(inst) end
 	e[prop] = text
 	inst[prop] = applyCase(text)
 end
@@ -200,6 +208,7 @@ local function new(class, props, parent)
 	if class == "ImageButton" then inst.AutoButtonColor = false end
 	if TEXT[class] then
 		Texts[inst] = {}
+		track(inst)
 		inst.FontFace = fontOf(nil)
 		inst.TextSize = 14
 		inst.TextXAlignment = Enum.TextXAlignment.Left
@@ -571,7 +580,8 @@ end
 
 local function makeIcon(parent, name, size, color, _, props)
 	props = props or {}
-	local root = new("Frame", { Name = "Icon", Size = Offset(size, size), Position = props.Position, AnchorPoint = props.AnchorPoint, ZIndex = props.ZIndex }, parent)
+	-- CanvasGroup: dozens of rotated segments are rendered once and moved as a single quad
+	local root = new("CanvasGroup", { Name = "Icon", Size = Offset(size, size), Position = props.Position, AnchorPoint = props.AnchorPoint, ZIndex = props.ZIndex }, parent)
 	local icon = { Root = root, Parts = {} }
 	function icon.Update(animated)
 		for _, part in icon.Parts do refresh(part, animated) end
@@ -666,6 +676,10 @@ function Section:_item(height, kind, name)
 	local item = { Frame = frame, Height = height, Kind = kind, Name = name, Section = self, Slots = {}, Visible = true }
 	table.insert(self.Items, item)
 	return item
+end
+
+function Section:Layout()
+	for _, item in self.Items do item.Frame.Visible = item.Visible ~= false end
 end
 
 -- Keybind modes
@@ -1345,19 +1359,24 @@ function Tab:Section(options)
 	local win = self.Window
 	local column = self.Columns[sideOf(options.Side)]
 	self.Order = (self.Order or 0) + 1
-	local outline = new("Frame", { Name = options.Name, Bg = "Outline", Size = Dim2(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, Radius = 7, LayoutOrder = self.Order }, column)
-	padding(outline, 1, 1, 1, 1)
-	listLayout(outline, 0)
-	local inline = new("Frame", { Bg = "Background", Size = Dim2(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, Radius = 6 }, outline)
-	listLayout(inline, 0)
-	local header = new("TextButton", { Bg = "Tab", Size = Dim2(1, 0, 0, 35), Radius = 6, LayoutOrder = 1 }, inline)
+	local outline = new("Frame", { Name = options.Name, Bg = "Outline", Size = Dim2(1, 0, 0, 59), Radius = 7, LayoutOrder = self.Order }, column)
+	local inline = new("Frame", { Bg = "Background", Position = Offset(1, 1), Size = Dim2(1, -2, 1, -2), Radius = 6 }, outline)
+	local header = new("TextButton", { Bg = "Tab", Size = Dim2(1, 0, 0, 35), Radius = 6 }, inline)
 	new("Frame", { Bg = "Tab", AnchorPoint = Vec2(0, 1), Position = Dim2(0, 0, 1, 0), Size = Dim2(1, 0, 0, 6) }, header)
 	new("Frame", { Bg = "Outline", AnchorPoint = Vec2(0, 1), Position = Dim2(0, 0, 1, 0), Size = Dim2(1, 0, 0, 1), ZIndex = 2 }, header)
 	makeIcon(header, options.Icon or "box", 18, "Accent", nil, { Position = Offset(10, 8) })
 	label(header, { Text = options.Name, X = 38, RowH = 35, TextSize = 15, Right = 10, Truncate = Enum.TextTruncate.AtEnd })
-	local body = new("Frame", { Size = Dim2(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 2 }, inline)
-	listLayout(body, 10)
+	local body = new("Frame", { Position = Offset(0, 35), Size = Dim2(1, 0, 0, 22) }, inline)
+	local layout = listLayout(body, 10)
 	padding(body, 10, 10, 12, 10)
+	local function resize()
+		-- AbsoluteContentSize is in screen pixels, so undo the DPI scale
+		local height = math.ceil(layout.AbsoluteContentSize.Y / win.Scale.Scale - 0.01) + 22
+		body.Size = Dim2(1, 0, 0, height)
+		outline.Size = Dim2(1, 0, 0, height + 37)
+	end
+	layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(resize)
+	resize()
 	local section = setmetatable({ Window = win, Tab = self, Name = options.Name, Root = outline, Body = body, Items = {} }, Section)
 	table.insert(win.Sections, section)
 	return section
@@ -1851,15 +1870,47 @@ end
 -- Window behaviour
 -------------------------------------------------------------------------------
 function Window:_makeDraggable(handle, target)
+	local follow
+	local function stop()
+		if follow then follow:Disconnect(); follow = nil end
+	end
+	local function lite(on)
+		if target ~= self.Holder then return end
+		if on and not self.LiteDrag then return end
+		self.Pages.Visible, self.TabList.Visible = not on, not on
+	end
 	handle.InputBegan:Connect(function(input)
 		if not isClick(input) then return end
+		stop()
+		if target == self.Holder then self:CloseFloating() end
 		local start, origin = mousePos(), target.Position
-		beginDrag(function(point)
-			local d = point - start
-			local screen = self.Screen.AbsoluteSize
-			local x = math.clamp(origin.X.Offset + d.X, -target.AbsoluteSize.X + 60, screen.X - 60)
-			local y = math.clamp(origin.Y.Offset + d.Y, 0, screen.Y - 30)
-			target.Position = Offset(x, y)
+		local x, y = origin.X.Offset, origin.Y.Offset
+		local goalX, goalY = x, y
+		local held = true
+		local released
+		released = UserInputService.InputEnded:Connect(function(ended)
+			if not isClick(ended) then return end
+			released:Disconnect()
+			held = false
+			lite(false)
+		end)
+		lite(true)
+		follow = RunService.RenderStepped:Connect(function(dt)
+			if not target.Parent then stop() return end
+			if held then
+				local d = mousePos() - start
+				local screen = self.Screen.AbsoluteSize
+				goalX = math.clamp(origin.X.Offset + d.X, -target.AbsoluteSize.X + 60, screen.X - 60)
+				goalY = math.clamp(origin.Y.Offset + d.Y, 0, screen.Y - 30)
+			end
+			local alpha = 1 - math.exp(-dt * self.DragSpeed)
+			x += (goalX - x) * alpha
+			y += (goalY - y) * alpha
+			local done = not held and abs(goalX - x) < 0.5 and abs(goalY - y) < 0.5
+			if done then x, y = goalX, goalY end
+			local position = Offset(round(x), round(y))
+			if target.Position ~= position then target.Position = position end
+			if done then stop() end
 		end)
 	end)
 end
@@ -1909,13 +1960,24 @@ function Window:ApplyPreset(name)
 	self:SetSize(preset.Size.X, preset.Size.Y)
 end
 
+function Window:_syncThemeRows()
+	self.ThemePending = false
+	for _, row in self.ThemeRows do
+		row.Color:Set(Current[row.Key], nil, true)
+		row.Color.Base = Current[row.Key]
+	end
+	refreshAll()
+end
+
 function Window:ApplyTheme(name, silent)
 	local theme = Themes[name]
 	if not theme then return end
+	for _, row in self.ThemeRows do
+		row.Color.Animation = "None"
+	end
 	for key, value in theme do Current[key] = value end
 	self.ThemeName = name
-	refreshAll()
-	for _, row in self.ThemeRows do row.Color:Set(Current[row.Key], nil, true) end
+	self:_syncThemeRows()
 	if not silent then self:Notify(('Applied "%s" theme.'):format(name)) end
 end
 
@@ -2150,9 +2212,11 @@ function Window:ImportTheme(json, name)
 	else
 		self.ThemeName = "Custom"
 	end
+	for _, row in self.ThemeRows do
+		row.Color.Animation = "None"
+	end
 	for key, color in theme do Current[key] = color end
-	refreshAll()
-	for _, row in self.ThemeRows do row.Color:Set(Current[row.Key], nil, true) end
+	self:_syncThemeRows()
 	if themeName ~= "" then self:SaveTheme(themeName) end
 	return true, applied
 end
@@ -2234,6 +2298,7 @@ function Window:BuildSettings(tab)
 			if token == dpiToken then self:SetDPI(v / 100) end
 		end)
 	end })
+	menu:Toggle({ Name = "Lite Drag", Default = self.LiteDrag, Callback = function(v) self.LiteDrag = v end })
 	if not self.HideUnload then menu:Button({ Name = "Unload", Confirm = true, Callback = function() self:Destroy() end }) end
 
 	local profiles = tab:Section({ Name = "Profiles", Icon = "box", Side = 1 })
@@ -2451,6 +2516,7 @@ function Blossom.new(options)
 		Connections = {}, Options = {}, Toggles = {}, UnloadCallbacks = {}, Order = 0, DPI = 1,
 		Visible = true, HideUnload = options.HideUnload == true, ThemeName = options.Theme or (Themes["Blood Moon"] and "Blood Moon" or "Blossom"),
 		MenuKey = options.MenuKey or Enum.KeyCode.RightShift, LastPopupTime = 0, DropdownClosedAt = 0, PopupStack = {},
+		LiteDrag = options.LiteDrag == true, DragSpeed = options.DragSpeed or 28,
 		OverlayWanted = {}, HotkeyOnlyAssigned = options.HotkeyOnlyAssigned == true, HotkeyOnlyEnabled = options.HotkeyOnlyEnabled == true,
 	}, Window)
 	LastWindow, Focus = win, win
@@ -2574,8 +2640,10 @@ function Blossom.new(options)
 		end
 	end))
 
+	local themeClock = 0
 	win.Loop = RunService.RenderStepped:Connect(function(dt)
-		if win.ThemePending then win.ThemePending = false; refreshAll() end
+		themeClock += dt
+		if win.ThemePending and themeClock >= 1 / 30 then themeClock, win.ThemePending = 0, false; refreshAll() end
 		if win.OpenDropdown then win.OpenDropdown.Follow() end
 		for _, color in win.Colors do
 			if color.Animation ~= "None" then color:Step(dt) end
