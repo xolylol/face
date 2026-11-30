@@ -1404,7 +1404,7 @@ function Window:Tab(options)
 	tab.Label = label(button, { Text = options.Name, X = 40, RowH = 35, TextSize = 15, Fg = textColor, Right = 6, Truncate = Enum.TextTruncate.AtEnd })
 	button.BackgroundTransparency = 1
 
-	tab.Page = new("Frame", { Name = options.Name, Size = Dim2(1, 0, 1, 0), Visible = false }, self.Pages)
+	tab.Page = new("Frame", { Name = options.Name, Size = Dim2(1, 0, 1, 0), Visible = false })
 	tab.Columns = {}
 	for i = 1, 2 do
 		local scroll = new("ScrollingFrame", {
@@ -1432,7 +1432,8 @@ function Window:SelectTab(tab, instant)
 	local previous = self.CurrentTab
 	self.CurrentTab = tab
 	self:CloseFloating()
-	if previous then previous.Page.Visible = false; previous.Paint() end
+	if previous then previous.Page.Visible = false; previous.Page.Parent = nil; previous.Paint() end
+	tab.Page.Parent = self.Pages
 	tab.Page.Visible = true
 	tab.Paint()
 	if not instant then
@@ -1869,48 +1870,53 @@ end
 -------------------------------------------------------------------------------
 -- Window behaviour
 -------------------------------------------------------------------------------
+local function guiParent(screen)
+	local ok = false
+	if typeof(gethui) == "function" then ok = pcall(function() screen.Parent = gethui() end) end
+	if not ok then ok = pcall(function() screen.Parent = game:GetService("CoreGui") end) end
+	if not ok or not screen.Parent then screen.Parent = Players.LocalPlayer:WaitForChild("PlayerGui") end
+end
+
+-- The window itself stays still while dragging: only an outline in its own ScreenGui moves,
+-- so the big UI tree is repositioned once, on release.
+function Window:_ghost()
+	if self.Ghost then return self.Ghost end
+	local screen = new("ScreenGui", { Name = "\0", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 101 })
+	guiParent(screen)
+	local frame = new("Frame", { Visible = false, Radius = 10 }, screen)
+	local stroke = new("UIStroke", { Thickness = 2 }, frame)
+	bind(stroke, "Color", "Accent")
+	self.Ghost, self.GhostScreen = frame, screen
+	return frame
+end
+
 function Window:_makeDraggable(handle, target)
-	local follow
-	local function stop()
-		if follow then follow:Disconnect(); follow = nil end
-	end
-	local function lite(on)
-		if target ~= self.Holder then return end
-		if on and not self.LiteDrag then return end
-		self.Pages.Visible, self.TabList.Visible = not on, not on
-	end
 	handle.InputBegan:Connect(function(input)
-		if not isClick(input) then return end
-		stop()
-		if target == self.Holder then self:CloseFloating() end
+		if not isClick(input) or self.Dragging then return end
+		self.Dragging = true
+		self:CloseFloating()
 		local start, origin = mousePos(), target.Position
-		local x, y = origin.X.Offset, origin.Y.Offset
-		local goalX, goalY = x, y
-		local held = true
-		local released
-		released = UserInputService.InputEnded:Connect(function(ended)
-			if not isClick(ended) then return end
-			released:Disconnect()
-			held = false
-			lite(false)
-		end)
-		lite(true)
-		follow = RunService.RenderStepped:Connect(function(dt)
-			if not target.Parent then stop() return end
-			if held then
-				local d = mousePos() - start
-				local screen = self.Screen.AbsoluteSize
-				goalX = math.clamp(origin.X.Offset + d.X, -target.AbsoluteSize.X + 60, screen.X - 60)
-				goalY = math.clamp(origin.Y.Offset + d.Y, 0, screen.Y - 30)
+		local goal = origin
+		local ghost = self.OutlineDrag and target == self.Holder and self:_ghost() or nil
+		if ghost then
+			ghost.Size = Offset(target.AbsoluteSize.X, target.AbsoluteSize.Y)
+			ghost.Position = origin
+			ghost.Visible = true
+		end
+		beginDrag(function(point)
+			local d = point - start
+			local screen = self.Screen.AbsoluteSize
+			goal = Offset(
+				round(math.clamp(origin.X.Offset + d.X, -target.AbsoluteSize.X + 60, screen.X - 60)),
+				round(math.clamp(origin.Y.Offset + d.Y, 0, screen.Y - 30)))
+			local moving = ghost or target
+			moving.Position = goal
+		end, function()
+			self.Dragging = false
+			if ghost then
+				ghost.Visible = false
+				target.Position = goal
 			end
-			local alpha = 1 - math.exp(-dt * self.DragSpeed)
-			x += (goalX - x) * alpha
-			y += (goalY - y) * alpha
-			local done = not held and abs(goalX - x) < 0.5 and abs(goalY - y) < 0.5
-			if done then x, y = goalX, goalY end
-			local position = Offset(round(x), round(y))
-			if target.Position ~= position then target.Position = position end
-			if done then stop() end
 		end)
 	end)
 end
@@ -2298,7 +2304,7 @@ function Window:BuildSettings(tab)
 			if token == dpiToken then self:SetDPI(v / 100) end
 		end)
 	end })
-	menu:Toggle({ Name = "Lite Drag", Default = self.LiteDrag, Callback = function(v) self.LiteDrag = v end })
+	menu:Toggle({ Name = "Outline Drag", Default = self.OutlineDrag, Callback = function(v) self.OutlineDrag = v end })
 	if not self.HideUnload then menu:Button({ Name = "Unload", Confirm = true, Callback = function() self:Destroy() end }) end
 
 	local profiles = tab:Section({ Name = "Profiles", Icon = "box", Side = 1 })
@@ -2460,6 +2466,8 @@ function Window:Destroy()
 	for _, connection in self.Connections do connection:Disconnect() end
 	if self.Loop then self.Loop:Disconnect() end
 	if Focus == self then Focus = nil end
+	for _, tab in self.Tabs do tab.Page:Destroy() end
+	if self.GhostScreen then self.GhostScreen:Destroy() end
 	self.Screen:Destroy()
 	for _, list in { self.Tabs, self.Sections } do
 		for _, object in list do if type(object) == "table" then setmetatable(object, DeadMeta) end end
@@ -2468,12 +2476,6 @@ function Window:Destroy()
 end
 Window.Unload = Window.Destroy
 
-local function guiParent(screen)
-	local ok = false
-	if typeof(gethui) == "function" then ok = pcall(function() screen.Parent = gethui() end) end
-	if not ok then ok = pcall(function() screen.Parent = game:GetService("CoreGui") end) end
-	if not ok or not screen.Parent then screen.Parent = Players.LocalPlayer:WaitForChild("PlayerGui") end
-end
 
 -------------------------------------------------------------------------------
 -- Constructor
@@ -2516,7 +2518,7 @@ function Blossom.new(options)
 		Connections = {}, Options = {}, Toggles = {}, UnloadCallbacks = {}, Order = 0, DPI = 1,
 		Visible = true, HideUnload = options.HideUnload == true, ThemeName = options.Theme or (Themes["Blood Moon"] and "Blood Moon" or "Blossom"),
 		MenuKey = options.MenuKey or Enum.KeyCode.RightShift, LastPopupTime = 0, DropdownClosedAt = 0, PopupStack = {},
-		LiteDrag = options.LiteDrag == true, DragSpeed = options.DragSpeed or 28,
+		OutlineDrag = options.OutlineDrag ~= false,
 		OverlayWanted = {}, HotkeyOnlyAssigned = options.HotkeyOnlyAssigned == true, HotkeyOnlyEnabled = options.HotkeyOnlyEnabled == true,
 	}, Window)
 	LastWindow, Focus = win, win
@@ -2583,6 +2585,7 @@ function Blossom.new(options)
 	win.Notifications = new("Frame", { Name = "Notifications", Position = Offset(16, 16), Size = Offset(400, 0), AutomaticSize = Enum.AutomaticSize.Y, ZIndex = 30 }, screen)
 	listLayout(win.Notifications, 6)
 
+	task.defer(function() win:Notify("ui r3 loaded") end)
 	win:_buildWatermark(options)
 	win:_buildHotkeys()
 	win:_buildKeybindMenu()
